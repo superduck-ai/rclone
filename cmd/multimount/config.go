@@ -7,10 +7,15 @@ import (
 	"os"
 )
 
-// MountSpec describes one filesystem or memory-store mount.
+// MountSpec describes one filesystem, memory-store, or git repository mount.
 type MountSpec struct {
 	FilesystemID    string  `json:"filesystem_id"`
 	MemoryStoreID   string  `json:"memory_store_id,omitempty"`
+	GitRepo         string  `json:"git_repo,omitempty"`
+	GitRef          string  `json:"git_ref,omitempty"`
+	GitAPIBase      string  `json:"git_api_base,omitempty"`
+	GitBaseURL      string  `json:"git_base_url,omitempty"`
+	GitCASDir       string  `json:"git_cas_dir,omitempty"`
 	BackendCacheTTL string  `json:"backend_cache_ttl,omitempty"`
 	Source          string  `json:"source"`
 	Destination     string  `json:"destination"`
@@ -49,23 +54,36 @@ func loadConfig(configPath string) (*MultiMountConfig, error) {
 	if cfg.ReadyFile == "" {
 		return nil, fmt.Errorf("config: ready_file is required")
 	}
-	if cfg.ServiceURL == "" {
-		return nil, fmt.Errorf("config: service_url is required")
-	}
 	if len(cfg.Mounts) == 0 {
 		return nil, fmt.Errorf("config: at least one mount is required")
 	}
+	needsServiceURL := false
 	for i := range cfg.Mounts {
 		mount := &cfg.Mounts[i]
-		if (mount.FilesystemID == "") == (mount.MemoryStoreID == "") {
-			return nil, fmt.Errorf("config: mounts[%d] must set exactly one of filesystem_id or memory_store_id", i)
+		kindCount := 0
+		if mount.FilesystemID != "" {
+			kindCount++
+			needsServiceURL = true
+		}
+		if mount.MemoryStoreID != "" {
+			kindCount++
+			needsServiceURL = true
+		}
+		if mount.GitRepo != "" {
+			kindCount++
+		}
+		if kindCount != 1 {
+			return nil, fmt.Errorf("config: mounts[%d] must set exactly one of filesystem_id, memory_store_id, or git_repo", i)
 		}
 		if mount.Destination == "" {
 			return nil, fmt.Errorf("config: mounts[%d].destination is required", i)
 		}
-		if mount.AuthToken == "" {
+		if mount.GitRepo == "" && mount.AuthToken == "" {
 			return nil, fmt.Errorf("config: mounts[%d].auth_token is required", i)
 		}
+	}
+	if needsServiceURL && cfg.ServiceURL == "" {
+		return nil, fmt.Errorf("config: service_url is required")
 	}
 	return cfg, nil
 }

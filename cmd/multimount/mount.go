@@ -2,6 +2,7 @@ package multimount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/internal/gitfs"
 	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
@@ -25,9 +27,18 @@ type mountState struct {
 
 type mountFunction func(*vfs.VFS, string, *mountlib.Options) (<-chan error, func() error, string, error)
 
-var mountDirect mountFunction = mount2.Mount
+var (
+	mountDirect        mountFunction = mount2.Mount
+	mountOverlayFn                   = mountOverlay
+	unmountOverlayFn                 = unmountOverlay
+	gitBootstrapFn                   = gitfs.Bootstrap
+	gitMountReadOnlyFn               = gitfs.MountReadOnly
+)
 
 func (spec MountSpec) identifier() string {
+	if spec.GitRepo != "" {
+		return "git_" + strings.ReplaceAll(strings.Trim(spec.GitRepo, "/"), "/", "_")
+	}
 	if spec.MemoryStoreID != "" {
 		return spec.MemoryStoreID
 	}
@@ -101,6 +112,9 @@ func parseFileMode(value string) vfscommon.FileMode {
 }
 
 func startMount(ctx context.Context, cfg *MultiMountConfig, spec MountSpec) (*mountState, error) {
+	if spec.GitRepo != "" {
+		return startGitMount(ctx, cfg, spec)
+	}
 	slug := mountSlug(spec)
 	stateDir := filepath.Join(cfg.StateDir, slug)
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -177,4 +191,112 @@ func startMount(ctx context.Context, cfg *MultiMountConfig, spec MountSpec) (*mo
 	}()
 
 	return &mountState{spec: spec, unmountFn: unmountFn, stateDir: stateDir}, nil
+}
+
+func startGitMount(ctx context.Context, cfg *MultiMountConfig, spec MountSpec) (*mountState, error) {
+	slug := mountSlug(spec)
+	stateDir := filepath.Join(cfg.StateDir, slug)
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating state dir %s: %w", stateDir, err)
+	}
+	if err := os.MkdirAll(spec.Destination, 0o755); err != nil {
+		return nil, fmt.Errorf("creating mount target %s: %w", spec.Destination, err)
+	}
+
+	casDir := spec.GitCASDir
+	if casDir == "" {
+		casDir = filepath.Join(cfg.StateDir, "git-cas")
+	}
+
+	tree, hydrator, err := gitBootstrapFn(ctx, gitfs.BootstrapConfig{
+		Repo:             spec.GitRepo,
+		Ref:              spec.GitRef,
+		APIBaseURL:       spec.GitAPIBase,
+		GitBaseURL:       spec.GitBaseURL,
+		Token:            spec.AuthToken,
+		CASDir:           casDir,
+		EnableGitObjects: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bootstrapping git repo %s: %w", spec.GitRepo, err)
+	}
+
+	devName := fmt.Sprintf("gitfs:%s:%s", spec.identifier(), spec.Destination)
+
+	if spec.ReadOnly {
+		mounted, err := gitMountReadOnlyFn(ctx, gitfs.MountConfig{
+			MountPoint:        spec.Destination,
+			Tree:              tree,
+			Hydrator:          hydrator,
+			DeviceName:        devName,
+			AllowOther:        true,
+			DirectMountStrict: true,
+			UID:               spec.UID,
+			GID:               spec.GID,
+			ExposeGitObjects:  false,
+		})
+		if err != nil {
+			hydrator.Close()
+			return nil, fmt.Errorf("mounting read-only gitfs %s: %w", spec.Destination, err)
+		}
+		hydrator.StartBackground()
+		return &mountState{
+			spec:      spec,
+			unmountFn: mounted.Unmount,
+			stateDir:  stateDir,
+		}, nil
+	}
+
+	lowerDir := filepath.Join(stateDir, "lower")
+	upperDir := filepath.Join(stateDir, "upper")
+	workDir := filepath.Join(stateDir, "work")
+	for _, d := range []string{lowerDir, upperDir, workDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			hydrator.Close()
+			return nil, fmt.Errorf("creating overlay dir %s: %w", d, err)
+		}
+	}
+
+	lowerMounted, err := gitMountReadOnlyFn(ctx, gitfs.MountConfig{
+		MountPoint:        lowerDir,
+		Tree:              tree,
+		Hydrator:          hydrator,
+		DeviceName:        devName,
+		AllowOther:        true,
+		DirectMountStrict: true,
+		UID:               spec.UID,
+		GID:               spec.GID,
+		ExposeGitObjects:  true,
+	})
+	if err != nil {
+		hydrator.Close()
+		return nil, fmt.Errorf("mounting lower gitfs %s: %w", lowerDir, err)
+	}
+
+	if err := gitfs.InitUpperGitDir(upperDir, tree, gitfs.GitMetaOptions{
+		RemoteURL: gitfs.CleanRemoteURL(spec.GitBaseURL, spec.GitRepo),
+		Branch:    spec.GitRef,
+	}); err != nil {
+		_ = lowerMounted.Unmount()
+		return nil, fmt.Errorf("initializing upper .git dir %s: %w", upperDir, err)
+	}
+
+	if err := mountOverlayFn(lowerDir, upperDir, workDir, spec.Destination); err != nil {
+		_ = lowerMounted.Unmount()
+		return nil, fmt.Errorf("mounting overlayfs %s: %w", spec.Destination, err)
+	}
+
+	hydrator.StartBackground()
+
+	unmountFn := func() error {
+		// Strict reverse order: unmount OverlayFS first, then lower read-only gitfs.
+		overlayErr := unmountOverlayFn(spec.Destination)
+		lowerErr := lowerMounted.Unmount()
+		return errors.Join(overlayErr, lowerErr)
+	}
+	return &mountState{
+		spec:      spec,
+		unmountFn: unmountFn,
+		stateDir:  stateDir,
+	}, nil
 }

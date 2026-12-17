@@ -47,7 +47,7 @@ func runMultiMountWith(configPath string, start startMountFunction, waitSignal w
 		waitGroup.Add(1)
 		go func(index int, spec MountSpec) {
 			defer waitGroup.Done()
-			fs.Logf(nil, "multimount: mounting %s -> %s", spec.FilesystemID, spec.Destination)
+			fs.Logf(nil, "multimount: mounting %s -> %s", spec.identifier(), spec.Destination)
 			state, err := start(context.Background(), cfg, spec)
 			results[index] = mountResult{state: state, err: err, spec: spec}
 		}(i, spec)
@@ -62,7 +62,7 @@ func runMultiMountWith(configPath string, start startMountFunction, waitSignal w
 			failed = true
 			continue
 		}
-		fs.Logf(nil, "multimount: mounted %s (%s) successfully", result.spec.Destination, result.spec.FilesystemID)
+		fs.Logf(nil, "multimount: mounted %s (%s) successfully", result.spec.Destination, result.spec.identifier())
 		states = append(states, result.state)
 	}
 
